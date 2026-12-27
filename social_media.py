@@ -183,6 +183,29 @@ def plan_cuts(dur, count, mode, cands, ranges=None):
     return [(edges[i], edges[i + 1]) for i in range(count) if edges[i + 1] - edges[i] > 1.0]
 
 
+def plan_spans(spans, count, cands, target=60.0):
+    """Reels taken only from the given (start, end) spans. count=None: as many as needed for about `target` seconds each.
+    -> [(start, end)] in order; never crosses from one span into the next."""
+    spans = [(a, b) for a, b in spans if b - a >= 3]
+    if not spans:
+        return []
+    total = sum(b - a for a, b in spans)
+    if count is None:
+        count = max(1, int(total / target + 0.999))
+    count = max(1, int(count))
+    if count <= len(spans):
+        return spans[:count]
+    share = [1] * len(spans)                       # one each, the rest to whichever span has the longest pieces
+    for _ in range(count - len(spans)):
+        i = max(range(len(spans)), key=lambda k: (spans[k][1] - spans[k][0]) / share[k])
+        share[i] += 1
+    out = []
+    for (a, b), n in zip(spans, share):
+        inner = [c - a for c in cands if a < c < b]
+        out += [(a + x, a + y) for x, y in plan_cuts(b - a, n, "chapters", inner)]
+    return out
+
+
 REEL_MAX_SEC = float(os.environ.get("REEL_MAX_SEC", 89))   # Facebook Reels: 90 s max, so every shared reel stays under it
 
 
