@@ -117,8 +117,10 @@ class Runner:
         self.tz = ZoneInfo(self.cfg.get("timezone") or "Asia/Karachi")
         _, brand = d.read_json(self.brand_dir, "brand.json") if self.brand_dir else (None, None)
         self.brand = brand or {}
-        self.backend = (self.brand.get("backend") or {})
-        self.bhash = hashlib.md5(json.dumps(self.backend, sort_keys=True).encode()).hexdigest()[:8]
+        full = dict(self.brand.get("backend") or {})
+        self.channel_brands = full.pop("channels", None) or {}
+        self.base_backend = full
+        self.use_brand("")
         self.idx_file, idx = d.read_json(self.cache_dir, "media_index.json")
         self.index = idx or {}
         self.index.setdefault("videos", {})
@@ -223,6 +225,19 @@ class Runner:
             return self.fetch(v["file_id"])
         except RuntimeError as e:
             raise Fail(f"Could not download the video from Drive: {str(e)[:120]}") from e
+
+    def hash_of(self, backend):
+        return hashlib.md5(json.dumps(backend, sort_keys=True).encode()).hexdigest()[:8]
+
+    def brand_for(self, channel_id):
+        own = dict(self.channel_brands.get(channel_id) or {})
+        primary = own.pop("primary", None) or self.brand.get("identity", {}).get("primary", "#4560e6")
+        return {**self.base_backend, **own}, primary
+
+    def use_brand(self, channel_id):
+        """Switch branding to this channel's kit (main kit when it has none)."""
+        self.backend, self.primary = self.brand_for(channel_id)
+        self.bhash = self.hash_of(self.backend)
 
     def brand_assets(self, kind):
         """kind video -> logo + extras; kind reel -> logo only. {slot: local path}"""
@@ -341,7 +356,8 @@ class Runner:
     def full_video(self, v):
         """-> (local path, drive file id, seconds the intro added). Same file serves YouTube and Facebook."""
         b = self.bucket(v["file_id"])
-        c = b.get("full")
+        slot = f"full_{self.bhash}"
+        c = b.get(slot)
         if c and c.get("brand") == self.bhash:
             try:
                 return self.fetch(c["file_id"], "branded"), c["file_id"], float(c.get("offset") or 0)
@@ -352,9 +368,9 @@ class Runner:
         if not assets:                       # nothing to add: the original is the video
             return src, v["file_id"], 0.0
         pr = M.probe(src)
-        tmp = self.work / "brandtmp" / v["file_id"]
+        tmp = self.work / "brandtmp" / f"{v['file_id']}_{self.bhash}"
         shutil.rmtree(tmp, ignore_errors=True)
-        out = self.work / "branded" / f"{v['file_id']}.mp4"
+        out = self.work / "branded" / f"{v['file_id']}_{self.bhash}.mp4"
         out.parent.mkdir(parents=True, exist_ok=True)
         log.info("branding complete video: %s", v.get("title"))
         _, offset = M.brand_video(src, out, pr, self.backend, assets, tmp)
@@ -363,7 +379,7 @@ class Runner:
         fid = self.drive.upload_file(out, f"{v['file_id']}_{self.bhash}.mp4", folder)
         if c and c.get("file_id"):
             self.drive.delete(c["file_id"])
-        b["full"] = {"file_id": fid, "offset": offset, "brand": self.bhash}
+        b[slot] = {"file_id": fid, "offset": offset, "brand": self.bhash}
         self.local[fid] = str(out)
         self.save_index()
         return str(out), fid, offset
@@ -429,7 +445,7 @@ class Runner:
             pkey = f"{self.reel_key(dict(reel, part=part, range_sec=reel.get('range_sec') if mode == 'manual' else None))}|{self.bhash}"
             if pkey in b["reels"]:
                 continue
-            out = self.work / "reels" / f"{v['file_id']}_{part:02d}.mp4"
+            out = self.work / "reels" / f"{v['file_id']}_{part:02d}_{self.bhash}.mp4"
             out.parent.mkdir(parents=True, exist_ok=True)
             a, z, speed = M.fit_reel(a, z, cands)          # Facebook Reels max 90 s
             log.info("rendering reel %d/%d (%.0fs-%.0fs, speed x%.3f) of %s", part, of, a, z, speed, v.get("title"))
@@ -656,6 +672,7 @@ class Runner:
         if not v.get("file_id"):
             raise Fail("The video has no output file in Drive.")
         ai = self.cfg["ai"]
+        self.use_brand((self.channel_of(item) or {}).get("id", ""))
         thumb_path, units, link, extra = None, 0, "", {}
         if kind == "video":
             path, pub_id, offset = self.full_video(v)
@@ -696,7 +713,7 @@ class Runner:
             if pl_name:
                 extra["playlist"] = pl_name
             if kind == "video":
-                thumb_path = build_thumbnail(item.get("thumbnail"), self.drive, self.work / "thumb", self.brand.get("identity", {}).get("primary", "#4560e6"))
+                thumb_path = build_thumbnail(item.get("thumbnail"), self.drive, self.work / "thumb", self.primary)
                 if thumb_path and self.yt.set_thumbnail(vid, thumb_path):
                     units += YT_COST["thumb"]
                 srt = self.srt_for(v)
@@ -779,17 +796,14 @@ class Runner:
                 if i.get("status") in ("Planned", "Uploading"):
                     pending.add((i.get("video") or {}).get("file_id"))
         for fid, b in list(self.index["videos"].items()):
-            stale_full = bool(b.get("full")) and b["full"].get("brand") != self.bhash
-            if fid in pending and not stale_full:
-                continue
-            if stale_full:
-                trash.append(b["full"]["file_id"])
-                b.pop("full", None)
+            fulls = [k for k in b if k == "full" or k.startswith("full_")]
+            live = {self.hash_of(self.brand_for(c)[0]) for c in ["", *self.channel_brands]}
+            stale = [k for k in fulls if b[k].get("brand") not in live]
+            trash.extend(b.pop(k)["file_id"] for k in stale)
             if fid in pending:
                 continue
             trash.extend(p["file_id"] for p in b.get("reels", {}).values())
-            if b.get("full"):
-                trash.append(b["full"]["file_id"])
+            trash.extend(b[k]["file_id"] for k in fulls if k in b)
             del self.index["videos"][fid]
             log.info("cache of video %s queued for deletion (nothing left to post)", fid)
         keep = []
